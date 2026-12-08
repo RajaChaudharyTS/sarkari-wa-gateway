@@ -25,6 +25,263 @@ const TARGET_JID = process.env.WHATSAPP_TARGET_JID || '120363429584632967@newsle
 const CF_WORKER_URL = process.env.CF_WORKER_URL || 'https://sarkari-jobs-alert-bot.rajachaudharyts.workers.dev';
 const AUTH_DIR = path.join(__dirname, 'auth_session');
 
+let sock = null;
+let isConnected = false;
+let isConnecting = false;
+let skipCloudRestore = false;
+let currentQrDataUrl = null;
+let currentQrString = null;
+let currentQrUpdatedAt = 0;
+let currentPairingCode = null;
+let lastPairRequestAt = 0;
+let reconnectTimer = null;
+let connectedUser = null;
+let lastError = null;
+
+function clearReconnectTimer() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function scheduleReconnect(delayMs = 3000) {
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToWhatsApp();
+    }, delayMs);
+}
+
+// Ensure auth dir exists
+if (!fs.existsSync(AUTH_DIR)) {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+}
+
+/**
+ * Cloudflare KV Session Sync
+ */
+async function clearCloudSession() {
+    try {
+        await fetch(`${CF_WORKER_URL}/api/wa-auth`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${GATEWAY_SECRET}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ cleared: true, creds: null, keys: null })
+        });
+        console.log('🧹 Cleared stale WhatsApp session in Cloudflare KV.');
+    } catch (e) {
+        console.log('Cloud session clear error:', e.message);
+    }
+}
+
+async function restoreSessionFromCloud() {
+    if (skipCloudRestore) {
+        console.log('⏭️ Skipping Cloudflare KV restore during fresh linking cycle.');
+        return false;
+    }
+    try {
+        console.log('🔄 Checking Cloudflare KV for saved session backup...');
+        const res = await fetch(`${CF_WORKER_URL}/api/wa-auth`, {
+            headers: { 'Authorization': `Bearer ${GATEWAY_SECRET}` }
+        });
+        if (res.ok) {
+            const data = await res.json();
+            if (data && data.creds && data.creds.registered) {
+                console.log('📦 Found valid registered session in Cloudflare KV! Restoring to disk...');
+                if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+                fs.writeFileSync(path.join(AUTH_DIR, 'creds.json'), JSON.stringify(data.creds, null, 2));
+                if (data.keys) {
+                    for (const [k, v] of Object.entries(data.keys)) {
+                        fs.writeFileSync(path.join(AUTH_DIR, k), typeof v === 'string' ? v : JSON.stringify(v));
+                    }
+                }
+                console.log('✅ Session restored from Cloudflare KV!');
+                return true;
+            }
+        }
+    } catch (e) {
+        console.log('Note: Cloudflare KV session restore skipped:', e.message);
+    }
+    return false;
+}
+
+async function backupSessionToCloud() {
+    try {
+        if (!isConnected || !sock?.authState?.creds?.registered) return;
+        const credsFile = path.join(AUTH_DIR, 'creds.json');
+        if (!fs.existsSync(credsFile)) return;
+        const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+        if (!creds || !creds.registered) return;
+
+        const files = fs.readdirSync(AUTH_DIR);
+        const keys = {};
+        for (const file of files) {
+            if (file !== 'creds.json') {
+                keys[file] = fs.readFileSync(path.join(AUTH_DIR, file), 'utf8');
+            }
+        }
+
+        await fetch(`${CF_WORKER_URL}/api/wa-auth`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${GATEWAY_SECRET}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ creds, keys })
+        });
+        console.log('☁️ WhatsApp session backed up to Cloudflare KV!');
+    } catch (e) {
+        console.log('Cloud session backup error:', e.message);
+    }
+}
+
+/**
+ * Initializes Baileys WhatsApp Connection
+ */
+async function connectToWhatsApp() {
+    if (isConnecting) return sock;
+    isConnecting = true;
+    clearReconnectTimer();
+
+    try {
+        if (sock) {
+            try {
+                sock.ev.removeAllListeners();
+                sock.end(new Error('Reinitializing WhatsApp socket'));
+            } catch (e) {}
+            sock = null;
+        }
+
+        if (!fs.existsSync(AUTH_DIR)) {
+            fs.mkdirSync(AUTH_DIR, { recursive: true });
+        }
+
+        // Try restoring session from Cloudflare KV only when not waiting for a fresh link
+        if (!skipCloudRestore && !fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+            await restoreSessionFromCloud();
+        }
+
+        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+        const { version, isLatest } = await fetchLatestBaileysVersion();
+        console.log(`📡 WhatsApp Web Version: ${version.join('.')} (Latest: ${isLatest})`);
+
+        sock = makeWASocket({
+            version,
+            auth: state,
+            printQRInTerminal: false,
+            logger: pino({ level: 'warn' }),
+            browser: Browsers.ubuntu('Chrome'),
+            syncFullHistory: false,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000
+        });
+
+        sock.ev.on('creds.update', async () => {
+            await saveCreds();
+            // Back up ONLY when authenticated and connected (never poison KV with partial pairing creds)
+            if (isConnected && sock?.authState?.creds?.registered) {
+                await backupSessionToCloud();
+            }
+        });
+
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                currentQrString = qr;
+                try {
+                    currentQrDataUrl = await QRCode.toDataURL(qr, {
+                        width: 400,
+                        margin: 2,
+                        color: { dark: '#111827', light: '#ffffff' }
+                    });
+                    currentQrUpdatedAt = Date.now();
+                    console.log('📲 Fresh QR Code generated. View at /qr');
+                } catch (qrErr) {
+                    console.error('Failed to convert QR to DataURL:', qrErr.message);
+                }
+            }
+
+            if (connection === 'close') {
+                const wasConnected = isConnected;
+                isConnected = false;
+                connectedUser = null;
+                currentQrDataUrl = null;
+                currentQrString = null;
+                const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+                lastError = `Connection closed (code: ${statusCode || 'unknown'})`;
+                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+                console.log(`⚠️ Connection closed. Code: ${statusCode}. Reconnecting: ${shouldReconnect}`);
+
+                if (shouldReconnect) {
+                    if (!wasConnected && !sock?.authState?.creds?.registered) {
+                        skipCloudRestore = true;
+                    }
+                    scheduleReconnect(3000);
+                } else {
+                    console.log('❌ WhatsApp Logged Out! Resetting local & Cloudflare auth session...');
+                    skipCloudRestore = true;
+                    currentPairingCode = null;
+                    try {
+                        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                        fs.mkdirSync(AUTH_DIR, { recursive: true });
+                    } catch (e) {}
+                    await clearCloudSession();
+                    scheduleReconnect(2000);
+                }
+            } else if (connection === 'open') {
+                isConnected = true;
+                skipCloudRestore = false;
+                currentQrDataUrl = null;
+                currentQrString = null;
+                currentQrUpdatedAt = 0;
+                currentPairingCode = null;
+                connectedUser = sock.user;
+                lastError = null;
+                // Reset reconnection backoff on successful connect
+                connectToWhatsApp._backoff = 5000;
+                console.log('====================================================');
+                console.log(`🎉 WHATSAPP CONNECTED! User: ${sock.user?.id || 'Unknown'}`);
+                console.log(`📢 Default Target Channel JID: ${TARGET_JID}`);
+                console.log('====================================================');
+
+                // Try auto-subscribing to default channel
+                if (TARGET_JID) {
+                    try {
+                        if (typeof sock.subscribeNewsletterUpdates === 'function') {
+                            await sock.subscribeNewsletterUpdates(TARGET_JID);
+                            console.log(`✅ Subscribed to newsletter updates: ${TARGET_JID}`);
+                        }
+                    } catch (e) {
+                        console.log('Newsletter subscribe note:', e.message);
+                    }
+                }
+
+                // Trigger a cloud backup of the fresh valid session
+                setTimeout(backupSessionToCloud, 2000);
+            }
+        });
+
+        return sock;
+    } catch (err) {
+        console.error('Initialization error:', err.message);
+        lastError = err.message;
+        // Exponential backoff: 5s, 10s, 20s, 40s, max 5 min
+        if (!connectToWhatsApp._backoff) connectToWhatsApp._backoff = 5000;
+        const delay = connectToWhatsApp._backoff;
+        console.log(`Retrying in ${delay / 1000}s...`);
+        connectToWhatsApp._backoff = Math.min(delay * 2, 300000);
+        scheduleReconnect(delay);
+    } finally {
+        isConnecting = false;
+    }
+}
+
+// Reset backoff on successful connection (called from connection.update 'open')
+
 // -------------------------------------------------------------
 // ROUTES
 // -------------------------------------------------------------
@@ -118,6 +375,7 @@ app.post('/pair-code', async (req, res) => {
         }
         lastPairRequestAt = now;
 
+        // Ensure socket is unlinked & ready before requesting pairing code
         if (!sock || sock.authState?.creds?.registered) {
             skipCloudRestore = true;
             try {
@@ -152,83 +410,172 @@ app.post('/pair-code', async (req, res) => {
 // 2. Web UI to view & scan live auto-refreshing QR Code or use Pairing Code
 app.get('/qr', (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    const qrSection = isConnected ? `
-        <div class="badge connected"><span class="dot"></span> 100% CONNECTED &amp; READY</div>
-        <div style="background: #0f172a; padding: 24px; border-radius: 14px; margin: 15px 0; border: 1px solid #22c55e;">
-            <div style="font-size: 48px; margin-bottom: 10px;">✅</div>
-            <h3 style="color: #4ade80; margin-bottom: 8px;">WhatsApp is Active!</h3>
-            <p style="color: #94a3b8; font-size: 14px;">Connected Number: <b>${connectedUser?.id || 'Active Phone'}</b></p>
-            <p style="color: #94a3b8; font-size: 14px; margin-top: 6px;">Target Channel: <b>${TARGET_JID}</b></p>
-        </div>
-        <p style="font-size: 13px; color: #64748b; margin-top: 15px;">Permanent Cloud Automation is live!</p>
-    ` : `
-        <div class="badge waiting"><span class="dot"></span> Waiting for WhatsApp Link...</div>
-        <div class="qr-box">
-            <img id="qr-img" src="${currentQrDataUrl || ''}" alt="WhatsApp QR Code" style="${currentQrDataUrl ? '' : 'display:none;'}" />
-            <div id="qr-placeholder" style="width: 280px; height: 280px; display: ${currentQrDataUrl ? 'none' : 'flex'}; align-items: center; justify-content: center; color: #334155; font-weight: bold;">Generating Fresh QR Code...</div>
-        </div>
-        <div id="qr-meta" class="live-meta">Auto-syncing live QR every 1.5s...</div>
-        <div class="pair-box">
-            <b style="font-size:13px; color:#38bdf8;">📱 Single Phone? Link with 8-Digit Code:</b>
-            <div style="font-size:12px; color:#94a3b8; margin-top:3px;">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; <b>Link with phone number instead</b></div>
-            <div class="pair-row">
-                <input id="phone-input" class="phone" type="tel" placeholder="91XXXXXXXXXX (with country code)" />
-                <button id="pair-btn" class="btn" onclick="requestCode()">Get Code</button>
-            </div>
-            <div id="pair-status" style="font-size:12px; color:#fbbf24; margin-top:6px;"></div>
-            <div id="pair-code-box" class="code-display"></div>
-        </div>
-        <div class="instructions">
-            <b>📲 Or Scan Live QR Code (2nd Phone / PC):</b>
-            <ol style="margin-top: 6px;"><li>Open WhatsApp &rarr; <b>Menu (⋮)</b> &rarr; <b>Linked Devices</b></li><li>Tap <b>Link a Device</b> and scan the auto-updating QR above</li></ol>
-        </div>
-        <button class="btn-sec" onclick="resetSession()">🔄 Reset Session / Generate Fresh QR</button>
-        <script>
-            var lastQrTs = ${currentQrUpdatedAt || 0};
-            async function pollQr() {
-                try {
-                    var res = await fetch('/qr-data?t=' + Date.now(), { cache: 'no-store' });
-                    var d = await res.json();
-                    if (d.connected) { location.reload(); return; }
-                    var img = document.getElementById('qr-img');
-                    var ph = document.getElementById('qr-placeholder');
-                    var meta = document.getElementById('qr-meta');
-                    if (d.qrDataUrl) {
-                        if (d.qrUpdatedAt !== lastQrTs || img.style.display === 'none') { img.src = d.qrDataUrl; lastQrTs = d.qrUpdatedAt; }
-                        img.style.display = 'block'; ph.style.display = 'none';
-                        var ageSec = d.qrUpdatedAt ? Math.max(0, Math.round((d.now - d.qrUpdatedAt) / 1000)) : 0;
-                        meta.textContent = 'Live QR active • Refreshed ' + ageSec + 's ago (auto-updates)';
-                    } else {
-                        img.style.display = 'none'; ph.style.display = 'flex';
-                        meta.textContent = d.lastError ? ('Reconnecting: ' + d.lastError) : 'Generating fresh QR...';
+    res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>WhatsApp Gateway - Link Device</title>
+        <style>
+            * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+            body { background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
+            .card { background: #1e293b; border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.5); width: 100%; max-width: 480px; padding: 24px; text-align: center; border: 1px solid #334155; }
+            h1 { font-size: 22px; margin-bottom: 6px; color: #38bdf8; }
+            p.sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; }
+            .qr-box { background: white; padding: 14px; border-radius: 16px; display: inline-block; margin-bottom: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
+            .qr-box img { width: 280px; height: 280px; display: block; border-radius: 8px; }
+            .live-meta { font-size: 12px; color: #94a3b8; margin-bottom: 16px; }
+            .instructions { text-align: left; background: #0f172a; padding: 14px; border-radius: 12px; font-size: 13px; line-height: 1.55; color: #cbd5e1; border: 1px solid #334155; margin-bottom: 14px; }
+            .instructions ol { padding-left: 18px; }
+            .pair-box { text-align: left; background: #0f172a; padding: 14px; border-radius: 12px; border: 1px solid #334155; margin-bottom: 12px; }
+            .pair-row { display: flex; gap: 8px; margin-top: 8px; }
+            input.phone { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #1e293b; color: #f8fafc; font-size: 14px; outline: none; }
+            button.btn { background: #0284c7; color: white; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer; }
+            button.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+            button.btn-sec { background: #334155; color: #e2e8f0; border: none; padding: 8px 14px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+            .code-display { margin-top: 10px; background: #172554; border: 1px solid #38bdf8; border-radius: 10px; padding: 12px; text-align: center; font-size: 26px; font-weight: 800; letter-spacing: 3px; color: #7dd3fc; display: none; }
+            .badge { display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 30px; font-weight: 600; font-size: 13px; margin-bottom: 16px; }
+            .badge.waiting { background: #ca8a04; color: #fef08a; }
+            .badge.connected { background: #16a34a; color: #dcfce7; }
+            .dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; animation: pulse 1.5s infinite; }
+            @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h1>WhatsApp Cloud Gateway</h1>
+            <p class="sub">Sarkari Result &amp; Govt Jobs Alerts</p>
+
+            ${isConnected ? `
+                <div class="badge connected">
+                    <span class="dot"></span> 100% CONNECTED &amp; READY
+                </div>
+                <div style="background: #0f172a; padding: 24px; border-radius: 14px; margin: 15px 0; border: 1px solid #22c55e;">
+                    <div style="font-size: 48px; margin-bottom: 10px;">✅</div>
+                    <h3 style="color: #4ade80; margin-bottom: 8px;">WhatsApp is Active!</h3>
+                    <p style="color: #94a3b8; font-size: 14px;">Connected Number: <b>${connectedUser?.id || 'Active Phone'}</b></p>
+                    <p style="color: #94a3b8; font-size: 14px; margin-top: 6px;">Target Channel: <b>${TARGET_JID}</b></p>
+                </div>
+                <p style="font-size: 13px; color: #64748b; margin-top: 15px;">Permanent Cloud Automation is live!</p>
+            ` : `
+                <div class="badge waiting">
+                    <span class="dot"></span> Waiting for WhatsApp Link...
+                </div>
+
+                <div class="qr-box">
+                    <img id="qr-img" src="${currentQrDataUrl || ''}" alt="WhatsApp QR Code" style="${currentQrDataUrl ? '' : 'display:none;'}" />
+                    <div id="qr-placeholder" style="width: 280px; height: 280px; display: ${currentQrDataUrl ? 'none' : 'flex'}; align-items: center; justify-content: center; color: #334155; font-weight: bold;">
+                        Generating Fresh QR Code...
+                    </div>
+                </div>
+                <div id="qr-meta" class="live-meta">Auto-syncing live QR every 1.5s...</div>
+
+                <div class="pair-box">
+                    <b style="font-size:13px; color:#38bdf8;">📱 Single Phone? Link with 8-Digit Code:</b>
+                    <div style="font-size:12px; color:#94a3b8; margin-top:3px;">WhatsApp → Linked Devices → Link a Device → <b>Link with phone number instead</b></div>
+                    <div class="pair-row">
+                        <input id="phone-input" class="phone" type="tel" placeholder="91XXXXXXXXXX (with country code)" />
+                        <button id="pair-btn" class="btn" onclick="requestCode()">Get Code</button>
+                    </div>
+                    <div id="pair-status" style="font-size:12px; color:#fbbf24; margin-top:6px;"></div>
+                    <div id="pair-code-box" class="code-display"></div>
+                </div>
+
+                <div class="instructions">
+                    <b>📲 Or Scan Live QR Code (2nd Phone / PC):</b>
+                    <ol style="margin-top: 6px;">
+                        <li>Open WhatsApp &rarr; <b>Menu (⋮)</b> &rarr; <b>Linked Devices</b></li>
+                        <li>Tap <b>Link a Device</b> and scan the auto-updating QR above</li>
+                    </ol>
+                </div>
+
+                <button class="btn-sec" onclick="resetSession()">🔄 Reset Session / Generate Fresh QR</button>
+
+                <script>
+                    let lastQrTs = ${currentQrUpdatedAt || 0};
+                    async function pollQr() {
+                        try {
+                            const res = await fetch('/qr-data?t=' + Date.now(), { cache: 'no-store' });
+                            const d = await res.json();
+                            if (d.connected) {
+                                location.reload();
+                                return;
+                            }
+                            const img = document.getElementById('qr-img');
+                            const ph = document.getElementById('qr-placeholder');
+                            const meta = document.getElementById('qr-meta');
+                            if (d.qrDataUrl) {
+                                if (d.qrUpdatedAt !== lastQrTs || img.style.display === 'none') {
+                                    img.src = d.qrDataUrl;
+                                    lastQrTs = d.qrUpdatedAt;
+                                }
+                                img.style.display = 'block';
+                                ph.style.display = 'none';
+                                const ageSec = d.qrUpdatedAt ? Math.max(0, Math.round((d.now - d.qrUpdatedAt) / 1000)) : 0;
+                                meta.textContent = '🟢 Live QR active • Refreshed ' + ageSec + 's ago (auto-updates)';
+                            } else {
+                                img.style.display = 'none';
+                                ph.style.display = 'flex';
+                                meta.textContent = d.lastError ? ('⏳ Reconnecting: ' + d.lastError) : '⏳ Generating fresh QR...';
+                            }
+                        } catch (e) {}
                     }
-                } catch (e) {}
-            }
-            setInterval(pollQr, 1500); pollQr();
-            async function requestCode() {
-                var inp = document.getElementById('phone-input');
-                var btn = document.getElementById('pair-btn');
-                var st = document.getElementById('pair-status');
-                var box = document.getElementById('pair-code-box');
-                var phone = (inp.value || '').trim();
-                btn.disabled = true; st.style.color = '#94a3b8'; st.textContent = 'Requesting 8-digit pairing code...'; box.style.display = 'none';
-                try {
-                    var r = await fetch('/pair-code', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: phone }) });
-                    var data = await r.json();
-                    if (data.status === 'connected') { location.reload(); return; }
-                    if (data.code) { box.textContent = data.code; box.style.display = 'block'; st.style.color = '#4ade80'; st.textContent = 'Enter this code in WhatsApp now!'; }
-                    else { st.style.color = '#f87171'; st.textContent = data.error || 'Failed to get code'; }
-                } catch (e) { st.style.color = '#f87171'; st.textContent = 'Network error: ' + e.message; }
-                finally { btn.disabled = false; }
-            }
-            async function resetSession() {
-                var meta = document.getElementById('qr-meta');
-                meta.textContent = 'Resetting session & generating fresh QR...';
-                try { await fetch('/reset-session', { method: 'POST' }); setTimeout(pollQr, 1200); } catch (e) {}
-            }
-        </script>
-    `;
-    res.send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>WhatsApp Gateway - Link Device</title><style>* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; } body { background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; } .card { background: #1e293b; border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.5); width: 100%; max-width: 480px; padding: 24px; text-align: center; border: 1px solid #334155; } h1 { font-size: 22px; margin-bottom: 6px; color: #38bdf8; } p.sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; } .qr-box { background: white; padding: 14px; border-radius: 16px; display: inline-block; margin-bottom: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); } .qr-box img { width: 280px; height: 280px; display: block; border-radius: 8px; } .live-meta { font-size: 12px; color: #94a3b8; margin-bottom: 16px; } .instructions { text-align: left; background: #0f172a; padding: 14px; border-radius: 12px; font-size: 13px; line-height: 1.55; color: #cbd5e1; border: 1px solid #334155; margin-bottom: 14px; } .instructions ol { padding-left: 18px; } .pair-box { text-align: left; background: #0f172a; padding: 14px; border-radius: 12px; border: 1px solid #334155; margin-bottom: 12px; } .pair-row { display: flex; gap: 8px; margin-top: 8px; } input.phone { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #1e293b; color: #f8fafc; font-size: 14px; outline: none; } button.btn { background: #0284c7; color: white; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer; } button.btn:disabled { opacity: 0.6; cursor: not-allowed; } button.btn-sec { background: #334155; color: #e2e8f0; border: none; padding: 8px 14px; border-radius: 8px; font-size: 12px; cursor: pointer; } .code-display { margin-top: 10px; background: #172554; border: 1px solid #38bdf8; border-radius: 10px; padding: 12px; text-align: center; font-size: 26px; font-weight: 800; letter-spacing: 3px; color: #7dd3fc; display: none; } .badge { display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 30px; font-weight: 600; font-size: 13px; margin-bottom: 16px; } .badge.waiting { background: #ca8a04; color: #fef08a; } .badge.connected { background: #16a34a; color: #dcfce7; } .dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; animation: pulse 1.5s infinite; } @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }</style></head><body><div class="card"><h1>WhatsApp Cloud Gateway</h1><p class="sub">Sarkari Result &amp; Govt Jobs Alerts</p>${qrSection}</div></body></html>`);
+                    setInterval(pollQr, 1500);
+                    pollQr();
+
+                    async function requestCode() {
+                        const inp = document.getElementById('phone-input');
+                        const btn = document.getElementById('pair-btn');
+                        const st = document.getElementById('pair-status');
+                        const box = document.getElementById('pair-code-box');
+                        const phone = (inp.value || '').trim();
+                        btn.disabled = true;
+                        st.style.color = '#94a3b8';
+                        st.textContent = 'Requesting 8-digit pairing code...';
+                        box.style.display = 'none';
+                        try {
+                            const r = await fetch('/pair-code', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ phone })
+                            });
+                            const data = await r.json();
+                            if (data.status === 'connected') {
+                                location.reload();
+                                return;
+                            }
+                            if (data.code) {
+                                box.textContent = data.code;
+                                box.style.display = 'block';
+                                st.style.color = '#4ade80';
+                                st.textContent = '✅ Enter this code in WhatsApp now!';
+                            } else {
+                                st.style.color = '#f87171';
+                                st.textContent = '⚠️ ' + (data.error || 'Failed to get code');
+                            }
+                        } catch (e) {
+                            st.style.color = '#f87171';
+                            st.textContent = '⚠️ Network error: ' + e.message;
+                        } finally {
+                            btn.disabled = false;
+                        }
+                    }
+
+                    async function resetSession() {
+                        const meta = document.getElementById('qr-meta');
+                        meta.textContent = '🔄 Resetting session & generating fresh QR...';
+                        try {
+                            await fetch('/reset-session', { method: 'POST' });
+                            setTimeout(pollQr, 1200);
+                        } catch (e) {}
+                    }
+                </script>
+            `}
+        </div>
+    </body>
+    </html>
+    `);
 });
 
 // 3. Inspect channels owned or subscribed
