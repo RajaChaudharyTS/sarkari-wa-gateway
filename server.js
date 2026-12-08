@@ -59,6 +59,24 @@ if (!fs.existsSync(AUTH_DIR)) {
 }
 
 /**
+ * Valid WhatsApp auth sessions have registered=true (pairing code) OR both me.id and account (QR scan).
+ * Partial unlinked pairing-code creds only have temporary me/pairingCode and no account.
+ */
+function isSessionAuthenticated(creds) {
+    return Boolean(creds && (creds.registered || (creds.me?.id && creds.account)));
+}
+
+function assertAckSuccess(queryRes, destination) {
+    const errCode = queryRes?.attrs?.error;
+    if (errCode) {
+        const err = new Error(`WhatsApp server rejected post (ACK error: ${errCode}) for ${destination}`);
+        err.isAckError = true;
+        err.ackError = errCode;
+        throw err;
+    }
+}
+
+/**
  * Cloudflare KV Session Sync
  */
 async function clearCloudSession() {
@@ -89,8 +107,8 @@ async function restoreSessionFromCloud() {
         });
         if (res.ok) {
             const data = await res.json();
-            if (data && data.creds && data.creds.registered) {
-                console.log('📦 Found valid registered session in Cloudflare KV! Restoring to disk...');
+            if (data && isSessionAuthenticated(data.creds)) {
+                console.log('📦 Found valid authenticated session in Cloudflare KV! Restoring to disk...');
                 if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
                 fs.writeFileSync(path.join(AUTH_DIR, 'creds.json'), JSON.stringify(data.creds, null, 2));
                 if (data.keys) {
@@ -110,11 +128,11 @@ async function restoreSessionFromCloud() {
 
 async function backupSessionToCloud() {
     try {
-        if (!isConnected || !sock?.authState?.creds?.registered) return;
+        if (!isConnected || !isSessionAuthenticated(sock?.authState?.creds)) return false;
         const credsFile = path.join(AUTH_DIR, 'creds.json');
-        if (!fs.existsSync(credsFile)) return;
+        if (!fs.existsSync(credsFile)) return false;
         const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
-        if (!creds || !creds.registered) return;
+        if (!isSessionAuthenticated(creds)) return false;
 
         const files = fs.readdirSync(AUTH_DIR);
         const keys = {};
@@ -124,7 +142,7 @@ async function backupSessionToCloud() {
             }
         }
 
-        await fetch(`${CF_WORKER_URL}/api/wa-auth`, {
+        const res = await fetch(`${CF_WORKER_URL}/api/wa-auth`, {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${GATEWAY_SECRET}`,
@@ -132,9 +150,14 @@ async function backupSessionToCloud() {
             },
             body: JSON.stringify({ creds, keys })
         });
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status} from Cloudflare KV backup`);
+        }
         console.log('☁️ WhatsApp session backed up to Cloudflare KV!');
+        return true;
     } catch (e) {
         console.log('Cloud session backup error:', e.message);
+        return false;
     }
 }
 
@@ -182,7 +205,7 @@ async function connectToWhatsApp() {
         sock.ev.on('creds.update', async () => {
             await saveCreds();
             // Back up ONLY when authenticated and connected (never poison KV with partial pairing creds)
-            if (isConnected && sock?.authState?.creds?.registered) {
+            if (isConnected && isSessionAuthenticated(sock?.authState?.creds)) {
                 await backupSessionToCloud();
             }
         });
@@ -192,6 +215,7 @@ async function connectToWhatsApp() {
 
             if (qr) {
                 currentQrString = qr;
+                lastError = null;
                 try {
                     currentQrDataUrl = await QRCode.toDataURL(qr, {
                         width: 400,
@@ -217,7 +241,7 @@ async function connectToWhatsApp() {
                 console.log(`⚠️ Connection closed. Code: ${statusCode}. Reconnecting: ${shouldReconnect}`);
 
                 if (shouldReconnect) {
-                    if (!wasConnected && !sock?.authState?.creds?.registered) {
+                    if (!wasConnected && !isSessionAuthenticated(sock?.authState?.creds)) {
                         skipCloudRestore = true;
                     }
                     scheduleReconnect(3000);
@@ -376,7 +400,7 @@ app.post('/pair-code', async (req, res) => {
         lastPairRequestAt = now;
 
         // Ensure socket is unlinked & ready before requesting pairing code
-        if (!sock || sock.authState?.creds?.registered) {
+        if (!sock || isSessionAuthenticated(sock.authState?.creds)) {
             skipCloudRestore = true;
             try {
                 fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -592,13 +616,14 @@ app.get('/newsletters', async (req, res) => {
     }
 });
 
-// 4. Query newsletter metadata by invite code
+// 4. Query newsletter metadata (by jid by default so viewer_metadata/role is included, or by ?code=...)
 app.get('/newsletter-meta', async (req, res) => {
     if (!sock || !isConnected) return res.status(503).json({ error: 'Not connected' });
     try {
-        const code = req.query.code || '0029VbDyzTz9RZAPvqZL7542';
+        const lookupType = req.query.code ? 'invite' : 'jid';
+        const lookupKey = req.query.code || req.query.jid || TARGET_JID;
         if (typeof sock.newsletterMetadata === 'function') {
-            const meta = await sock.newsletterMetadata('invite', code);
+            const meta = await sock.newsletterMetadata(lookupType, lookupKey);
             return res.json(meta);
         }
         // Direct MEX query fallback
@@ -616,7 +641,7 @@ app.get('/newsletter-meta', async (req, res) => {
                     attrs: { query_id: '6563316087068696' },
                     content: Buffer.from(JSON.stringify({
                         variables: {
-                            input: { key: code, type: 'INVITE' },
+                            input: { key: lookupKey, type: lookupType.toUpperCase() },
                             fetch_creation_time: true,
                             fetch_full_image: true,
                             fetch_viewer_metadata: true
@@ -826,8 +851,10 @@ app.post('/send', async (req, res) => {
                 let queryRes = null;
                 try {
                     queryRes = await sock.query(stanza);
+                    assertAckSuccess(queryRes, destination);
                     console.log('✅ Priority 1 Success (Server ACK received):', JSON.stringify(queryRes));
                 } catch (qErr) {
+                    if (qErr.isAckError) throw qErr;
                     console.warn('sock.query note:', qErr.message, 'attempting relayMessage fallback...');
                     await sock.relayMessage(destination, { imageMessage }, { messageId: msgId });
                 }
@@ -866,6 +893,7 @@ app.post('/send', async (req, res) => {
             };
 
             const queryRes = await sock.query(stanza);
+            assertAckSuccess(queryRes, destination);
             console.log('✅ Priority 2 Success (ACK received):', JSON.stringify(queryRes));
             return res.json({
                 status: 'success',
@@ -942,6 +970,7 @@ app.get('/test-channel', async (req, res) => {
             }]
         };
         const queryRes = await sock.query(stanza);
+        assertAckSuccess(queryRes, TARGET_JID);
         res.json({ status: 'success', messageId: msgId, response: queryRes });
     } catch (err) {
         // Fallback to sendMessage
@@ -990,6 +1019,7 @@ app.get('/test-photo', async (req, res) => {
             }]
         };
         const queryRes = await sock.query(stanza);
+        assertAckSuccess(queryRes, TARGET_JID);
         res.json({
             status: 'success',
             directPath: mediaData.directPath,
@@ -1011,7 +1041,7 @@ const server = app.listen(PORT, () => {
 process.on('SIGTERM', async () => {
     console.log('⚠️ SIGTERM received. Shutting down gracefully...');
     try {
-        if (isConnected && sock?.authState?.creds?.registered) {
+        if (isConnected && isSessionAuthenticated(sock?.authState?.creds)) {
             await backupSessionToCloud();
         }
     } catch (e) {
